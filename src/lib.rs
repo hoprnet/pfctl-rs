@@ -340,13 +340,30 @@ impl PfCtl {
     pub fn add_rule(&mut self, anchor: &str, rule: &FilterRule) -> Result<()> {
         let mut pfioc_rule = ffi::pfvar::pfioc_rule::new_zeroed();
 
-        pfioc_rule.pool_ticket = utils::get_pool_ticket(self.fd())?;
+        let pool_ticket = utils::get_pool_ticket(self.fd())?;
         pfioc_rule.ticket = utils::get_ticket(self.fd(), anchor, AnchorKind::Filter)?;
         utils::copy_anchor_name(anchor, &mut pfioc_rule.anchor[..])?;
         rule.try_copy_to(&mut pfioc_rule.rule)?;
 
+        // Keep the backing storage alive until PF has copied the rule below.
+        let pool = if let Some(pool_addr) = rule.get_route().get_pool_addr() {
+            // Register pool address with firewall
+            utils::add_pool_address(self.fd(), pool_addr.clone(), pool_ticket)?;
+
+            // copy address pool in pf_rule
+            let mut pool = PoolAddrList::new(core::slice::from_ref(pool_addr))?;
+            pool.write_to(&mut pfioc_rule.rule.rpool.list);
+            Some(pool)
+        } else {
+            None
+        };
+
+        pfioc_rule.pool_ticket = pool_ticket;
         pfioc_rule.action = ffi::pfvar::PF_CHANGE_ADD_TAIL as u32;
-        ioctl_guard!(ffi::pf_change_rule(self.fd(), &mut pfioc_rule))
+
+        ioctl_guard!(ffi::pf_change_rule(self.fd(), &mut pfioc_rule))?;
+        drop(pool);
+        Ok(())
     }
 
     pub fn set_rules(&mut self, anchor: &str, change: AnchorChange) -> Result<()> {
@@ -363,15 +380,19 @@ impl PfCtl {
 
         let pool_ticket = utils::get_pool_ticket(self.fd())?;
 
-        if let Some(nat_to) = rule.get_nat_to() {
+        // Keep the backing storage alive until PF has copied the rule below.
+        let nat_pool = if let Some(nat_to) = rule.get_nat_to() {
             // register NAT address in newly created address pool
             utils::add_pool_address(self.fd(), nat_to.ip(), pool_ticket)?;
 
             // copy address pool in pf_rule
-            let nat_pool = nat_to.ip().to_pool_addr_list()?;
-            pfioc_rule.rule.rpool.list = unsafe { nat_pool.to_palist() };
+            let mut nat_pool = nat_to.ip().to_pool_addr_list()?;
+            nat_pool.write_to(&mut pfioc_rule.rule.rpool.list);
             nat_to.port().try_copy_to(&mut pfioc_rule.rule.rpool)?;
-        }
+            Some(nat_pool)
+        } else {
+            None
+        };
 
         // set tickets
         pfioc_rule.pool_ticket = pool_ticket;
@@ -379,7 +400,9 @@ impl PfCtl {
 
         // append rule
         pfioc_rule.action = ffi::pfvar::PF_CHANGE_ADD_TAIL as u32;
-        ioctl_guard!(ffi::pf_change_rule(self.fd(), &mut pfioc_rule))
+        ioctl_guard!(ffi::pf_change_rule(self.fd(), &mut pfioc_rule))?;
+        drop(nat_pool);
+        Ok(())
     }
 
     pub fn add_redirect_rule(&mut self, anchor: &str, rule: &RedirectRule) -> Result<()> {
@@ -394,8 +417,8 @@ impl PfCtl {
         utils::add_pool_address(self.fd(), redirect_to.ip(), pool_ticket)?;
 
         // copy address pool in pf_rule
-        let redirect_pool = redirect_to.ip().to_pool_addr_list()?;
-        pfioc_rule.rule.rpool.list = unsafe { redirect_pool.to_palist() };
+        let mut redirect_pool = redirect_to.ip().to_pool_addr_list()?;
+        redirect_pool.write_to(&mut pfioc_rule.rule.rpool.list);
         redirect_to.port().try_copy_to(&mut pfioc_rule.rule.rpool)?;
 
         // set tickets
@@ -404,7 +427,9 @@ impl PfCtl {
 
         // append rule
         pfioc_rule.action = ffi::pfvar::PF_CHANGE_ADD_TAIL as u32;
-        ioctl_guard!(ffi::pf_change_rule(self.fd(), &mut pfioc_rule))
+        ioctl_guard!(ffi::pf_change_rule(self.fd(), &mut pfioc_rule))?;
+        drop(redirect_pool);
+        Ok(())
     }
 
     pub fn add_scrub_rule(&mut self, anchor: &str, rule: &ScrubRule) -> Result<()> {
@@ -436,15 +461,15 @@ impl PfCtl {
     /// Returns total number of removed states upon success, otherwise
     /// ErrorKind::AnchorDoesNotExist if anchor does not exist.
     pub fn clear_states(&mut self, anchor_name: &str, kind: AnchorKind) -> Result<u32> {
-        let pfsync_states = self.get_states_inner()?;
+        let pfsync_states = self.get_states()?;
         if !pfsync_states.is_empty() {
             self.with_anchor_rule(anchor_name, kind, |anchor_rule| {
                 pfsync_states
                     .iter()
-                    .filter(|pfsync_state| pfsync_state.anchor == anchor_rule.nr)
+                    .filter(|pfsync_state| pfsync_state.as_raw().anchor == anchor_rule.nr)
                     .map(|pfsync_state| {
                         let mut pfioc_state_kill = ffi::pfvar::pfioc_state_kill::new_zeroed();
-                        setup_pfioc_state_kill(pfsync_state, &mut pfioc_state_kill);
+                        setup_pfioc_state_kill(pfsync_state, &mut pfioc_state_kill)?;
                         ioctl_guard!(ffi::pf_kill_states(self.fd(), &mut pfioc_state_kill))?;
                         // psk_af holds the number of killed states
                         Ok(pfioc_state_kill.psk_af as u32)
@@ -486,7 +511,7 @@ impl PfCtl {
     /// All current states can be obtained via [get_states].
     pub fn kill_state(&mut self, state: &State) -> Result<()> {
         let mut pfioc_state_kill = ffi::pfvar::pfioc_state_kill::new_zeroed();
-        setup_pfioc_state_kill(state.as_raw(), &mut pfioc_state_kill);
+        setup_pfioc_state_kill(state, &mut pfioc_state_kill)?;
         ioctl_guard!(ffi::pf_kill_states(self.fd(), &mut pfioc_state_kill))?;
         Ok(())
     }
@@ -635,15 +660,44 @@ fn setup_pfioc_states(
 
 /// Setup pfioc_state_kill from pfsync_state
 fn setup_pfioc_state_kill(
-    pfsync_state: &ffi::pfvar::pfsync_state,
+    state: &State,
     pfioc_state_kill: &mut ffi::pfvar::pfioc_state_kill,
-) {
+) -> Result<()> {
+    let pfsync_state = state.as_raw();
     pfioc_state_kill.psk_af = pfsync_state.af_lan;
     pfioc_state_kill.psk_proto = pfsync_state.proto;
     pfioc_state_kill.psk_proto_variant = pfsync_state.proto_variant;
     pfioc_state_kill.psk_ifname = pfsync_state.ifname;
-    pfioc_state_kill.psk_src.addr.v.a.addr = pfsync_state.lan.addr;
-    pfioc_state_kill.psk_dst.addr.v.a.addr = pfsync_state.ext_lan.addr;
+
+    // The kernel matches psk_src against lan for outbound states and against ext_lan for inbound ones.
+    let local = (pfsync_state.lan.addr, state.local_address()?.port());
+    let remote = (pfsync_state.ext_lan.addr, state.remote_address()?.port());
+    let ((src_addr, src_port), (dst_addr, dst_port)) = match state.direction()? {
+        Direction::In => (remote, local),
+        _ => (local, remote),
+    };
+    pfioc_state_kill.psk_src.addr.v.a.addr = src_addr;
+    pfioc_state_kill.psk_dst.addr.v.a.addr = dst_addr;
+
+    // A zero mask matches every address.
+    let full_mask = ffi::pfvar::pf_addr {
+        pfa: ffi::pfvar::pf_addr__bindgen_ty_1 { _addr8: [0xff; 16] },
+    };
+    pfioc_state_kill.psk_src.addr.v.a.mask = full_mask;
+    pfioc_state_kill.psk_dst.addr.v.a.mask = full_mask;
+
+    // Without a port operator any port matches; other protocols keep a call id or SPI in that slot.
+    if state.proto().is_ok() {
+        pfioc_state_kill.psk_src.xport.range = ffi::pfvar::pf_port_range {
+            port: [src_port.to_be(), 0],
+            op: ffi::pfvar::PF_OP_EQ as u8,
+        };
+        pfioc_state_kill.psk_dst.xport.range = ffi::pfvar::pf_port_range {
+            port: [dst_port.to_be(), 0],
+            op: ffi::pfvar::PF_OP_EQ as u8,
+        };
+    }
+    Ok(())
 }
 
 #[cfg(test)]
